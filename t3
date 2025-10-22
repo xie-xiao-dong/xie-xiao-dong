@@ -1,0 +1,461 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <pthread.h>
+#include <omp.h>
+#include <emmintrin.h>  // 用于SIMD指令
+#include <string.h>
+
+#define MAX_INT_STR_LEN 11  // 整数最大字符串长度（含符号）
+#define INSERTION_THRESHOLD 16  // 插入排序阈值
+#define CACHE_LINE_SIZE 64  // 缓存行大小（字节）
+
+// 交换函数
+static inline void swap(int *a, int *b) {
+    int temp = *a;
+    *a = *b;
+    *b = temp;
+}
+
+// 快速随机数生成（LCG算法）
+static unsigned long seed = 1;
+static inline void fast_srand(unsigned long s) { seed = s; }
+static inline int fast_rand() {
+    seed = seed * 1103515245 + 12345;
+    return (int)(seed / 65536) % 32768;
+}
+
+// ==================== 快速排序相关函数 ====================
+
+// 随机选择pivot
+static inline int random_pivot(int low, int high) {
+    return low + fast_rand() % (high - low + 1);
+}
+
+// 三数取中选择pivot
+static inline int median_of_three(int *arr, int low, int high) {
+    int mid = low + (high - low) / 2;
+    if (arr[low] > arr[mid]) swap(&arr[low], &arr[mid]);
+    if (arr[low] > arr[high]) swap(&arr[low], &arr[high]);
+    if (arr[mid] > arr[high]) swap(&arr[mid], &arr[high]);
+    return mid;
+}
+
+// 插入排序
+static inline void insertion_sort(int *arr, int low, int high) {
+    for (int i = low + 1; i <= high; i++) {
+        int key = arr[i];
+        int j = i - 1;
+        while (j >= low && arr[j] > key) {
+            arr[j + 1] = arr[j];  // 移位替代交换
+            j--;
+        }
+        arr[j + 1] = key;
+    }
+}
+
+// 双向扫描分区函数
+static inline int partition(int *arr, int low, int high, int pivot_type) {
+    // 选择pivot
+    int pivot_idx = (pivot_type == 0) ? random_pivot(low, high) : median_of_three(arr, low, high);
+    swap(&arr[pivot_idx], &arr[high]);
+    int pivot = arr[high];
+
+    // 双向扫描
+    int left = low, right = high - 1;
+    while (left <= right) {
+        // 预取数据到缓存
+        if (left + 20 < high) __builtin_prefetch(&arr[left + 20], 0, 3);
+        if (right - 20 > low) __builtin_prefetch(&arr[right - 20], 0, 3);
+
+        while (__builtin_expect(left <= right && arr[left] <= pivot, 1)) left++;
+        while (__builtin_expect(left <= right && arr[right] > pivot, 1)) right--;
+        if (left < right) swap(&arr[left], &arr[right]);
+    }
+    swap(&arr[left], &arr[high]);  // pivot归位
+    return left;
+}
+
+// 递归快速排序
+void quicksort_recursive(int *arr, int low, int high, int pivot_type) {
+    // 小规模数组用插入排序
+    if (__builtin_expect(high - low + 1 <= INSERTION_THRESHOLD, 0)) {
+        insertion_sort(arr, low, high);
+        return;
+    }
+    if (__builtin_expect(low < high, 1)) {
+        int pi = partition(arr, low, high, pivot_type);
+        // 尾递归优化（右侧用循环处理）
+        if (pi - low < high - pi) {
+            quicksort_recursive(arr, low, pi - 1, pivot_type);
+            low = pi + 1;
+        } else {
+            quicksort_recursive(arr, pi + 1, high, pivot_type);
+            high = pi - 1;
+        }
+    }
+}
+
+// 缓存行填充的栈结构
+typedef struct {
+    int low;
+    int high;
+    char padding[CACHE_LINE_SIZE - 2 * sizeof(int)];  // 缓存行对齐
+} StackFrame;
+
+// 非递归快速排序
+void quicksort_iterative(int *arr, int low, int high, int pivot_type) {
+    if (low >= high) return;
+
+    // 动态计算栈大小（log2(n)）
+    int max_depth = 2 + (int)(log2(high - low + 1) + 1);
+    StackFrame *stack = (StackFrame *)malloc(sizeof(StackFrame) * max_depth);
+    int stack_depth = 0;
+
+    // 优先处理小分区，减少栈深度
+    while (low < high) {
+        int pi = partition(arr, low, high, pivot_type);
+        if (pi - low < high - pi) {
+            stack[stack_depth++] = (StackFrame){pi + 1, high};
+            high = pi - 1;
+        } else {
+            stack[stack_depth++] = (StackFrame){low, pi - 1};
+            low = pi + 1;
+        }
+    }
+
+    // 处理栈中剩余分区
+    while (stack_depth > 0) {
+        StackFrame frame = stack[--stack_depth];
+        low = frame.low;
+        high = frame.high;
+        while (low < high) {
+            int pi = partition(arr, low, high, pivot_type);
+            if (pi - low < high - pi) {
+                stack[stack_depth++] = (StackFrame){pi + 1, high};
+                high = pi - 1;
+            } else {
+                stack[stack_depth++] = (StackFrame){low, pi - 1};
+                low = pi + 1;
+            }
+        }
+    }
+    free(stack);
+}
+
+// ==================== 归并排序相关函数 ====================
+
+// SIMD优化的合并函数
+static inline void merge_simd(int *arr, int left, int mid, int right, int *buffer) {
+    int n1 = mid - left + 1;
+    int n2 = right - mid;
+    int *L = buffer, *R = buffer + n1;
+    
+    // 批量复制（利用memcpy优化）
+    memcpy(L, arr + left, n1 * sizeof(int));
+    memcpy(R, arr + mid + 1, n2 * sizeof(int));
+
+    int i = 0, j = 0, k = left;
+    // SIMD批量处理（每次4个元素）
+    while (i + 3 < n1 && j + 3 < n2) {
+        __m128i vecL = _mm_loadu_si128((__m128i*)(L + i));
+        __m128i vecR = _mm_loadu_si128((__m128i*)(R + j));
+        __m128i mask = _mm_cmple_epi32(vecL, vecR);  // L <= R的掩码
+        int mask_val = _mm_movemask_ps(_mm_castsi128_ps(mask));
+
+        // 根据掩码合并
+        for (int bit = 0; bit < 4; bit++) {
+            if (mask_val & (1 << bit)) {
+                arr[k++] = L[i++];
+            } else {
+                arr[k++] = R[j++];
+            }
+        }
+    }
+    // 处理剩余元素
+    while (i < n1) arr[k++] = L[i++];
+    while (j < n2) arr[k++] = R[j++];
+}
+
+// 串行归并排序
+static void merge_sort_serial(int *arr, int left, int right, int *buffer) {
+    if (left < right) {
+        int mid = left + (right - left) / 2;
+        merge_sort_serial(arr, left, mid, buffer);
+        merge_sort_serial(arr, mid + 1, right, buffer);
+        merge_simd(arr, left, mid, right, buffer);
+    }
+}
+
+// 并行归并排序内部函数
+static void merge_sort_parallel_internal(int *arr, int left, int right, int depth, int *buffer) {
+    if (depth <= 0 || right - left + 1 <= INSERTION_THRESHOLD) {
+        merge_sort_serial(arr, left, right, buffer);
+        return;
+    }
+
+    int mid = left + (right - left) / 2;
+    #pragma omp parallel sections num_threads(2)
+    {
+        #pragma omp section
+        merge_sort_parallel_internal(arr, left, mid, depth - 1, buffer);
+        
+        #pragma omp section
+        merge_sort_parallel_internal(arr, mid + 1, right, depth - 1, buffer + (mid - left + 1));
+    }
+
+    merge_simd(arr, left, mid, right, buffer);
+}
+
+// 并行归并排序（动态线程数优化）
+void merge_sort_parallel(int *arr, int left, int right) {
+    int data_size = right - left + 1;
+    int max_threads = omp_get_max_threads();
+    // 根据数据量动态调整线程数
+    int threads_used = (data_size < 10000) ? 1 :
+                      (data_size < 100000) ? max_threads / 2 : max_threads;
+
+    omp_set_num_threads(threads_used);
+    int *buffer = (int *)malloc(data_size * sizeof(int));  // 预分配缓冲区
+    #pragma omp parallel
+    {
+        #pragma omp single nowait
+        merge_sort_parallel_internal(arr, left, right, (int)log2(threads_used) + 1, buffer);
+    }
+    free(buffer);
+}
+
+// ==================== 测试数据生成与读取 ====================
+
+// 快速整数转字符串
+static inline int int_to_str(int num, char *buf) {
+    char *start = buf;
+    if (num < 0) {
+        *buf++ = '-';
+        num = -num;
+    }
+    char *p = buf;
+    do {
+        *p++ = '0' + (num % 10);
+        num /= 10;
+    } while (num > 0);
+    *p = '\0';
+    // 反转数字部分
+    char *end = p - 1;
+    while (buf < end) {
+        char tmp = *buf;
+        *buf++ = *end;
+        *end-- = tmp;
+    }
+    return p - start;
+}
+
+// 线程数据生成参数
+typedef struct {
+    char *filename;
+    int start;
+    int end;
+    unsigned long seed;
+} ChunkArgs;
+
+// 多线程生成数据块
+static void *generate_chunk(void *arg) {
+    ChunkArgs *args = (ChunkArgs*)arg;
+    FILE *fp = fopen(args->filename, "r+");
+    fseek(fp, args->start * (MAX_INT_STR_LEN + 1), SEEK_SET);
+
+    fast_srand(args->seed);
+    char buf[MAX_INT_STR_LEN + 2];
+    for (int i = args->start; i < args->end; i++) {
+        int num = fast_rand();
+        int len = int_to_str(num, buf);
+        buf[len] = '\n';
+        fwrite(buf, 1, len + 1, fp);
+    }
+    fclose(fp);
+    free(arg);
+    return NULL;
+}
+
+// 生成测试数据
+void generate_test_data(const char *filename, int count) {
+    // 预分配文件大小
+    FILE *fp = fopen(filename, "w");
+    fseek(fp, count * (MAX_INT_STR_LEN + 1), SEEK_SET);
+    fputc('\0', fp);
+    fclose(fp);
+
+    int threads = omp_get_max_threads();
+    pthread_t *tids = (pthread_t *)malloc(threads * sizeof(pthread_t));
+    int chunk_size = count / threads;
+
+    for (int i = 0; i < threads; i++) {
+        ChunkArgs *args = (ChunkArgs *)malloc(sizeof(ChunkArgs));
+        args->filename = (char *)filename;
+        args->start = i * chunk_size;
+        args->end = (i == threads - 1) ? count : (i + 1) * chunk_size;
+        args->seed = time(0) + i;
+        pthread_create(&tids[i], NULL, generate_chunk, args);
+    }
+
+    // 等待所有线程完成
+    for (int i = 0; i < threads; i++) {
+        pthread_join(tids[i], NULL);
+    }
+    free(tids);
+}
+
+// 从缓冲区解析整数
+static int *parse_int_from_buffer(const char *buf, size_t size, int *count) {
+    *count = 0;
+    const char *ptr = buf;
+    const char *end = buf + size;
+    int *data = (int *)malloc(size / 2);  // 预分配空间
+
+    while (ptr < end) {
+        // 跳过空白字符
+        while (ptr < end && (*ptr == ' ' || *ptr == '\n' || *ptr == '\r')) ptr++;
+        if (ptr >= end) break;
+
+        // 解析整数
+        int num = 0;
+        int sign = 1;
+        if (*ptr == '-') { sign = -1; ptr++; }
+        while (ptr < end && *ptr >= '0' && *ptr <= '9') {
+            num = num * 10 + (*ptr - '0');
+            ptr++;
+        }
+        data[(*count)++] = num * sign;
+
+        // 动态扩容
+        if (*count % 100000 == 0) {
+            int *new_data = (int *)realloc(data, (*count + 100000) * sizeof(int));
+            if (new_data) data = new_data;
+        }
+    }
+
+    // 精确大小
+    int *final_data = (int *)realloc(data, *count * sizeof(int));
+    return final_data ? final_data : data;
+}
+
+// 内存映射读取数据
+int *read_int_data(const char *filename, int *count) {
+    int fd = open(filename, O_RDONLY);
+    if (fd == -1) { perror("open failed"); return NULL; }
+
+    struct stat st;
+    fstat(fd, &st);
+    off_t file_size = st.st_size;
+
+    // 内存映射
+    char *map = (char *)mmap(NULL, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) { perror("mmap failed"); return NULL; }
+
+    int *data = parse_int_from_buffer(map, file_size, count);
+    munmap(map, file_size);  // 解除映射
+    return data;
+}
+
+// 性能测试相关函数 
+
+// 高精度计时
+static inline double get_time() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+// 检查排序正确性
+static inline int is_sorted(int *arr, int n) {
+    for (int i = 0; i < n - 1; i++) {
+        if (arr[i] > arr[i + 1]) return 0;
+    }
+    return 1;
+}
+⦁	
+// 性能测试
+void test_performance(const char *data_file, const char *result_file) {
+    int n;
+    int *data = read_int_data(data_file, &n);
+    if (!data) return;
+
+    // 备份原始数据
+    int *backup = (int *)malloc(n * sizeof(int));
+    memcpy(backup, data, n * sizeof(int));
+
+    FILE *fp = fopen(result_file, "a");
+    if (!fp) { perror("fopen failed"); free(data); free(backup); return; }
+
+    double start, end;
+
+    // 测试递归快排（随机pivot）
+    memcpy(data, backup, n * sizeof(int));
+    start = get_time();
+    quicksort_recursive(data, 0, n - 1, 0);
+    end = get_time();
+    fprintf(fp, "quicksort_recursive_random,%d,%.6f,%d\n",
+            n, end - start, is_sorted(data, n));
+
+    // 测试递归快排（三数取中）
+    memcpy(data, backup, n * sizeof(int));
+    start = get_time();
+    quicksort_recursive(data, 0, n - 1, 1);
+    end = get_time();
+    fprintf(fp, "quicksort_recursive_median,%d,%.6f,%d\n",
+            n, end - start, is_sorted(data, n));
+
+    // 测试非递归快排（随机pivot）
+    memcpy(data, backup, n * sizeof(int));
+    start = get_time();
+    quicksort_iterative(data, 0, n - 1, 0);
+    end = get_time();
+    fprintf(fp, "quicksort_iterative_random,%d,%.6f,%d\n",
+            n, end - start, is_sorted(data, n));
+
+    // 测试并行归并排序
+    memcpy(data, backup, n * sizeof(int));
+    start = get_time();
+    merge_sort_parallel(data, 0, n - 1);
+    end = get_time();
+    fprintf(fp, "merge_sort_parallel,%d,%.6f,%d\n",
+            n, end - start, is_sorted(data, n));
+
+    free(backup);
+    free(data);
+    fclose(fp);
+}
+
+// 主函数
+int main() {
+    // 生成不同规模的测试数据
+    int sizes[] = {1000, 10000, 50000, 100000, 500000, 1000000};
+    int num_sizes = sizeof(sizes) / sizeof(sizes[0]);
+
+    for (int i = 0; i < num_sizes; i++) {
+        char filename[50];
+        sprintf(filename, "test_data_%d.txt", sizes[i]);
+        generate_test_data(filename, sizes[i]);
+        printf("Generated: %s\n", filename);
+    }
+
+    // 性能测试
+    const char *result_file = "performance_results.csv";
+    FILE *fp = fopen(result_file, "w");
+    fprintf(fp, "algorithm,data_size,time_sec,sorted_correctly\n");
+    fclose(fp);
+
+    for (int i = 0; i < num_sizes; i++) {
+        char filename[50];
+        sprintf(filename, "test_data_%d.txt", sizes[i]);
+        printf("Testing: %s\n", filename);
+        test_performance(filename, result_file);
+    }
+
+    printf("All tests completed. Results in %s\n", result_file);
+    return 0;
+}
